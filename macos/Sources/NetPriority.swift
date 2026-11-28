@@ -134,6 +134,12 @@ final class Store: ObservableObject {
     @Published var hideInactive: Bool {
         didSet { UserDefaults.standard.set(hideInactive, forKey: "hideInactive") }
     }
+    // menu bar panel state (no @State: SwiftUI macros aren't available with CLT)
+    @Published var panelShown = false
+    @Published var hoveredID: String?
+    @Published var refreshTick = 0
+    private var lastPing = Date.distantPast
+
     @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
 
     private let monitor = NWPathMonitor()
@@ -195,8 +201,14 @@ final class Store: ObservableObject {
     func prioritize(_ kind: Kind) {
         let first = services.filter { $0.kind == kind }
         let rest = services.filter { $0.kind != kind }
-        withAnimation(.snappy) { services = first + rest }
-        apply()
+        guard !busy else { return }
+        busy = true
+        withAnimation(.spring(response: 0.45, dampingFraction: 0.75)) { services = first + rest }
+        // let the reorder animation play before the (blocking) password dialog appears
+        Task {
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            apply()
+        }
     }
 
     func apply() {
@@ -212,7 +224,7 @@ final class Store: ObservableObject {
                 ? "Ακυρώθηκε"
                 : "Σφάλμα: \(err[NSAppleScript.errorMessage] ?? "")"
             busy = false
-            reload()
+            withAnimation(.spring(response: 0.45, dampingFraction: 0.75)) { reload() }
             return
         }
         messageIsError = false
@@ -224,7 +236,19 @@ final class Store: ObservableObject {
         }
     }
 
+    func refreshAnimated() {
+        refreshTick += 1
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) { reload() }
+    }
+
+    /// Ping at most every 30 s (used when the menu bar panel opens).
+    func autoPing() {
+        guard Date().timeIntervalSince(lastPing) > 30 else { return }
+        testLatency()
+    }
+
     func testLatency() {
+        lastPing = Date()
         for s in services where s.connected {
             guard let i = services.firstIndex(of: s) else { continue }
             services[i].pinging = true
@@ -503,26 +527,191 @@ struct SettingsView: View {
     }
 }
 
-struct MenuContent: View {
+// MARK: - Menu bar panel
+
+struct MenuPanel: View {
     @EnvironmentObject var store: Store
     @Environment(\.openWindow) private var openWindow
+    @Namespace private var ns
+
     var body: some View {
-        Text("Τώρα: \(store.current?.name ?? "—")")
-        Divider()
-        Button { store.prioritize(.wifi) } label: {
-            Label("Wi-Fi πρώτα", systemImage: store.firstKind == .wifi ? "checkmark" : "wifi")
+        VStack(spacing: 12) {
+            hero.appear(store.panelShown, 0)
+            switcher.appear(store.panelShown, 1)
+            list.appear(store.panelShown, 2)
+            footer.appear(store.panelShown, 3)
         }
-        Button { store.prioritize(.ethernet) } label: {
-            Label("Ethernet πρώτα", systemImage: store.firstKind == .ethernet ? "checkmark" : "cable.connector.horizontal")
+        .padding(14)
+        .frame(width: 320)
+        .background(alignment: .top) {
+            // soft colour wash that follows the active network
+            LinearGradient(colors: [(store.current?.kind.tint ?? .gray).opacity(0.35), .clear],
+                           startPoint: .top, endPoint: .bottom)
+                .frame(height: 160)
+                .animation(.easeInOut(duration: 0.6), value: store.current?.kind)
         }
-        Divider()
-        Button("Άνοιγμα παραθύρου…") {
-            openWindow(id: "main")
-            NSApp.activate(ignoringOtherApps: true)
+        .onAppear {
+            store.reload()
+            withAnimation(.spring(response: 0.5, dampingFraction: 0.8)) { store.panelShown = true }
+            store.autoPing()
         }
-        Button("Ανανέωση") { store.reload() }
-        Divider()
-        Button("Έξοδος") { NSApp.terminate(nil) }.keyboardShortcut("q")
+        .onDisappear { store.panelShown = false; store.hoveredID = nil }
+    }
+
+    // current connection
+    var hero: some View {
+        let cur = store.current
+        return HStack(spacing: 12) {
+            Image(systemName: cur?.kind.icon ?? "wifi.slash")
+                .font(.system(size: 20, weight: .semibold))
+                .contentTransition(.symbolEffect(.replace))
+                .symbolEffect(.bounce, value: cur?.id)
+                .frame(width: 44, height: 44)
+                .glassCard(cornerRadius: 22, tint: cur?.kind.tint ?? .red)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("ΤΩΡΑ").font(.caption2.weight(.heavy)).foregroundStyle(.secondary)
+                Text(cur?.name ?? "Χωρίς σύνδεση").font(.headline)
+                    .contentTransition(.interpolate)
+                Text(cur?.ip ?? "—").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
+            }
+            Spacer()
+            Group {
+                if cur?.pinging == true {
+                    ProgressView().controlSize(.small)
+                } else if let ms = cur?.latency {
+                    VStack(alignment: .trailing, spacing: 0) {
+                        Text(String(format: "%.0f", ms)).font(.title2.weight(.bold).monospacedDigit())
+                            .contentTransition(.numericText(value: ms))
+                        Text("ms").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .foregroundStyle(ms < 40 ? .green : ms < 100 ? .yellow : .red)
+                }
+            }
+            .transition(.scale.combined(with: .opacity))
+        }
+        .padding(12)
+        .glassCard(cornerRadius: 20)
+        .animation(.spring(response: 0.45, dampingFraction: 0.8), value: cur?.id)
+        .animation(.spring(response: 0.45, dampingFraction: 0.8), value: cur?.latency)
+    }
+
+    // Wi-Fi / Ethernet segmented switch with a sliding glass pill
+    var switcher: some View {
+        HStack(spacing: 4) {
+            segment(.wifi, "Wi-Fi")
+            segment(.ethernet, "Ethernet")
+        }
+        .padding(4)
+        .glassCard(cornerRadius: 16)
+        .animation(.spring(response: 0.45, dampingFraction: 0.72), value: store.firstKind)
+    }
+
+    func segment(_ kind: Kind, _ title: String) -> some View {
+        let on = store.firstKind == kind
+        return Button { store.prioritize(kind) } label: {
+            HStack(spacing: 6) {
+                Image(systemName: kind.icon)
+                    .symbolEffect(.bounce, value: on)
+                Text(title).fontWeight(.semibold)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 9)
+            .foregroundStyle(on ? Color.white : Color.primary.opacity(0.75))
+            .background {
+                if on {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(kind.tint.gradient)
+                        .shadow(color: kind.tint.opacity(0.5), radius: 8, y: 2)
+                        .matchedGeometryEffect(id: "pill", in: ns)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(store.busy)
+        .overlay(alignment: .trailing) {
+            if store.busy && on {
+                ProgressView().controlSize(.mini).tint(.white).padding(.trailing, 10)
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    // compact priority list
+    var list: some View {
+        let vis = store.visible
+        return VStack(spacing: 4) {
+            ForEach(Array(vis.enumerated()), id: \.element.id) { i, s in
+                let inUse = !s.device.isEmpty && s.device == store.defaultIface
+                let hovered = store.hoveredID == s.id
+                HStack(spacing: 10) {
+                    Text("\(i + 1)").font(.caption.weight(.bold).monospacedDigit())
+                        .frame(width: 20, height: 20)
+                        .background(Circle().fill(.primary.opacity(0.08)))
+                        .contentTransition(.numericText())
+                    Image(systemName: s.kind.icon)
+                        .foregroundStyle(s.connected ? s.kind.tint : .secondary)
+                        .frame(width: 18)
+                    Text(s.name).font(.callout).lineLimit(1)
+                    Spacer()
+                    if let ms = s.latency {
+                        Text(String(format: "%.0f ms", ms)).font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Circle()
+                        .fill(s.connected ? Color.green : s.cableActive ? .orange : .gray.opacity(0.5))
+                        .frame(width: 7, height: 7)
+                        .shadow(color: s.connected ? .green : .clear, radius: inUse ? 4 : 0)
+                        .scaleEffect(inUse ? 1.25 : 1)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(inUse ? s.kind.tint.opacity(0.18) : hovered ? Color.primary.opacity(0.07) : .clear)
+                )
+                .scaleEffect(hovered ? 1.015 : 1)
+                .onHover { h in
+                    withAnimation(.easeOut(duration: 0.15)) { store.hoveredID = h ? s.id : (store.hoveredID == s.id ? nil : store.hoveredID) }
+                }
+                .transition(.asymmetric(insertion: .move(edge: .top).combined(with: .opacity),
+                                        removal: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.45, dampingFraction: 0.78), value: vis.map(\.id))
+    }
+
+    var footer: some View {
+        HStack(spacing: 8) {
+            Button {
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+            } label: {
+                Label("Άνοιγμα", systemImage: "macwindow").frame(maxWidth: .infinity)
+            }
+            Button { store.refreshAnimated(); store.testLatency() } label: {
+                Image(systemName: "arrow.clockwise")
+                    .rotationEffect(.degrees(Double(store.refreshTick) * 360))
+                    .animation(.spring(response: 0.6, dampingFraction: 0.7), value: store.refreshTick)
+            }
+            .help("Ανανέωση + ping")
+            Button { NSApp.terminate(nil) } label: { Image(systemName: "power") }
+                .keyboardShortcut("q")
+                .help("Έξοδος")
+        }
+        .controlSize(.large)
+        .glassButton()
+        .glassGroup(spacing: 8)
+    }
+}
+
+extension View {
+    /// Staggered slide-up + fade when the panel opens.
+    func appear(_ shown: Bool, _ i: Int) -> some View {
+        self.opacity(shown ? 1 : 0)
+            .offset(y: shown ? 0 : 10)
+            .scaleEffect(shown ? 1 : 0.97)
+            .animation(.spring(response: 0.5, dampingFraction: 0.8).delay(Double(i) * 0.05), value: shown)
     }
 }
 
@@ -539,9 +728,10 @@ struct NetPriorityApp: App {
         Settings { SettingsView().environmentObject(store) }
 
         MenuBarExtra {
-            MenuContent().environmentObject(store)
+            MenuPanel().environmentObject(store)
         } label: {
             Image(systemName: store.current?.kind.icon ?? "network.slash")
         }
+        .menuBarExtraStyle(.window)
     }
 }
